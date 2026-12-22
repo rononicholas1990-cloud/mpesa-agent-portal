@@ -1,0 +1,132 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>M-Pesa Agent Portal</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+
+<body>
+
+<header>
+    <div class="brand">
+        <div class="logo">M</div>
+        <div>
+            <strong>M-PESA AGENT PORTAL</strong>
+            <small>Deposit & Withdrawal Services</small>
+        </div>
+    </div>
+    <span class="online">● Online Portal</span>
+</header>
+
+<main>
+
+<section class="hero">
+    <div>
+        <p class="eyebrow">MOBILE MONEY SERVICES</p>
+        <h1>Manage your <em>M-Pesa transactions.</em></h1>
+        <p>
+            Submit deposits and agent cash withdrawal
+            requests using our online platform.
+        </p>
+    </div>
+</section>
+
+<section class="panel">
+
+    <div class="tabs">
+        <button class="tab active" data-type="deposit">
+            Deposit
+        </button>
+
+        <button class="tab" data-type="cash_withdrawal_request">
+            Withdraw Cash
+        </button>
+    </div>
+
+    <form id="txForm">
+
+        <label>
+            Customer Phone Number
+            <input
+                name="phone"
+                placeholder="07XXXXXXXX"
+                required
+            >
+        </label>
+
+        <label>
+            M-Pesa Agent Number
+            <input
+                name="agentNumber"
+                placeholder="Enter agent number"
+                required
+            >
+        </label>
+
+        <label>
+            M-Pesa Store Number
+            <input
+                name="storeNumber"
+                placeholder="Enter store number"
+                required
+            >
+        </label>
+
+        <label>
+            Amount (KES)
+            <input
+                name="amount"
+                type="number"
+                min="10"
+                max="150000"
+                placeholder="Enter amount"
+                required
+            >
+        </label>
+
+        <div class="notice" id="notice">
+            Deposit collection requires an active ZetuPay merchant integration.
+        </div>
+
+        <button class="submit" id="submit" type="submit">
+            Continue
+        </button>
+
+        <p id="result"></p>
+
+    </form>
+
+</section>
+
+<section class="info-grid">
+
+    <article>
+        <h3>Secure transactions</h3>
+        <p>Each request receives a unique reference.</p>
+    </article>
+
+    <article>
+        <h3>Agent verification</h3>
+        <p>Agent approval is required for cash withdrawals.</p>
+    </article>
+
+    <article>
+        <h3>Transaction records</h3>
+        <p>Keep track of submitted transaction requests.</p>
+    </article>
+
+</section>
+
+<footer>
+    M-Pesa Agent Portal | Independent platform, not an official Safaricom website.
+</footer>
+
+</main>
+
+<script src="app.js"></script>
+
+</body>
+</html>
