@@ -17,22 +17,8 @@ const pool = new Pool({
     : false
 });
 
-app.use(helmet({ contentSecurityPolicy: false }));
-
-// Preserve the exact raw JSON body for ZetuPay signature verification.
-app.use(express.json({
-  limit: "100kb",
-  verify: (req, res, buffer) => {
-    req.rawBody = Buffer.from(buffer);
-  }
-}));
-
-app.use(express.static(path.join(__dirname, "public")));
-
-app.use("/api", rateLimit({
-  windowMs: 60000,
-  limit: 40
-}));
+const ZETUPAY_API =
+  "https://pay.zetupay.co.ke/api/v1";
 
 const clean = value => String(value ?? "").trim();
 
@@ -42,60 +28,67 @@ function generateReference() {
     crypto.randomBytes(3).toString("hex").toUpperCase();
 }
 
-function validPhone(phone) {
-  return /^(?:2547|2541|07|01)\d{8}$/.test(phone);
+function normalizePhone(value) {
+  const phone = clean(value).replace(/[+\s-]/g, "");
+
+  if (/^0[17]\d{8}$/.test(phone)) {
+    return "254" + phone.slice(1);
+  }
+
+  if (/^254[17]\d{8}$/.test(phone)) {
+    return phone;
+  }
+
+  return null;
 }
 
-// VERIFY ZETUPAY WEBHOOK SIGNATURE
+function secureCompare(a, b) {
+  const first = Buffer.from(String(a || ""));
+  const second = Buffer.from(String(b || ""));
 
-function verifyZetuPaySignature(req) {
-  const secret = process.env.ZETUPAY_SECRET_KEY;
-  const header = req.get("x-zetupay-signature") || "";
-
-  if (!secret || !req.rawBody) return false;
-
-  const parts = {};
-
-  for (const item of header.split(",")) {
-    const index = item.indexOf("=");
-
-    if (index === -1) continue;
-
-    const key = item.slice(0, index).trim();
-    const value = item.slice(index + 1).trim();
-
-    parts[key] = value;
-  }
-
-  const timestamp = Number(parts.t);
-  const signature = parts.v1 || "";
-
-  if (
-    !Number.isInteger(timestamp) ||
-    !/^[a-f0-9]{64}$/i.test(signature)
-  ) {
-    return false;
-  }
-
-  const currentTime = Math.floor(Date.now() / 1000);
-
-  if (Math.abs(currentTime - timestamp) > 300) {
-    return false;
-  }
-
-  const expected = crypto
-    .createHmac("sha256", secret)
-    .update(`${parts.t}.${req.rawBody.toString("utf8")}`)
-    .digest("hex");
-
-  const receivedBuffer = Buffer.from(signature, "hex");
-  const expectedBuffer = Buffer.from(expected, "hex");
-
-  return (
-    receivedBuffer.length === expectedBuffer.length &&
-    crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
-  );
+  return first.length === second.length &&
+    crypto.timingSafeEqual(first, second);
 }
+
+// DATABASE SETUP
+
+async function initializeDatabase() {
+  await pool.query(`
+    ALTER TABLE transactions
+    ADD COLUMN IF NOT EXISTS payment_key TEXT,
+    ADD COLUMN IF NOT EXISTS wave_transaction_id TEXT,
+    ADD COLUMN IF NOT EXISTS receipt_number TEXT,
+    ADD COLUMN IF NOT EXISTS payment_phone TEXT
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS zetupay_webhook_events (
+      wave_transaction_id TEXT PRIMARY KEY,
+      reference TEXT NOT NULL,
+      amount NUMERIC NOT NULL,
+      received_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+}
+
+// SECURITY AND MIDDLEWARE
+
+app.use(helmet({
+  contentSecurityPolicy: false
+}));
+
+app.use(express.json({
+  limit: "100kb"
+}));
+
+app.use(express.static(
+  path.join(__dirname, "public")
+));
+
+app.use("/api", rateLimit({
+  windowMs: 60000,
+  limit: 40
+}));
 
 // HEALTH CHECK
 
@@ -106,40 +99,221 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// ZETUPAY TRANSACTION CALLBACK
-// URL:
-// https://mpesa-agent-portal.onrender.com/api/zetupay/webhook
+// CREATE DEPOSIT AND INITIATE REAL STK PUSH
+
+app.post("/api/transactions", async (req, res) => {
+  const client = await pool.connect();
+
+  try {
+    const type = clean(req.body.type);
+    const phone = normalizePhone(req.body.phone);
+    const agent = clean(req.body.agentNumber);
+    const store = clean(req.body.storeNumber);
+    const amount = Number(req.body.amount);
+
+    if (!["deposit", "cash_withdrawal_request"].includes(type)) {
+      return res.status(400).json({
+        error: "Invalid transaction type"
+      });
+    }
+
+    if (!phone) {
+      return res.status(400).json({
+        error: "Enter a valid Kenyan phone number"
+      });
+    }
+
+    if (!agent || !store) {
+      return res.status(400).json({
+        error: "Agent and store numbers are required"
+      });
+    }
+
+    if (
+      !Number.isInteger(amount) ||
+      amount < 10 ||
+      amount > 150000
+    ) {
+      return res.status(400).json({
+        error: "Amount must be between KES 10 and KES 150,000"
+      });
+    }
+
+    const reference = generateReference();
+
+    const initialStatus = type === "deposit"
+      ? "awaiting_payment"
+      : "awaiting_agent";
+
+    await client.query("BEGIN");
+
+    const result = await client.query(
+      `INSERT INTO transactions
+       (reference, type, customer_phone, agent_number,
+        store_number, amount, status, payment_phone)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       RETURNING *`,
+      [
+        reference,
+        type,
+        phone,
+        agent,
+        store,
+        amount,
+        initialStatus,
+        phone
+      ]
+    );
+
+    await client.query("COMMIT");
+
+    const transaction = result.rows[0];
+
+    // Withdrawal requests are recorded for agent processing.
+    if (type === "cash_withdrawal_request") {
+      return res.status(201).json({
+        success: true,
+        transaction,
+        message: "Withdrawal request submitted. Await agent authorization."
+      });
+    }
+
+    // Start ZetuPay STK Push on the server.
+    const secret = process.env.ZETUPAY_SECRET_KEY;
+
+    if (!secret || !secret.startsWith("sk_live_")) {
+      return res.status(503).json({
+        success: false,
+        reference,
+        error: "Production ZetuPay Secret Key is not configured"
+      });
+    }
+
+    const response = await fetch(
+      `${ZETUPAY_API}/payment/stk-push`,
+      {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${secret}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": reference
+        },
+        body: JSON.stringify({
+          amount,
+          phoneNumber: phone,
+          reference,
+          identifier: `agent:${agent}|store:${store}`
+        })
+      }
+    );
+
+    const resultData = await response.json();
+
+    if (!response.ok || !resultData.success) {
+      console.error(
+        "ZetuPay STK error:",
+        response.status,
+        resultData
+      );
+
+      return res.status(502).json({
+        success: false,
+        reference,
+        error: resultData.message ||
+          resultData.error ||
+          "Unable to initiate M-Pesa payment"
+      });
+    }
+
+    const payment = resultData.data;
+
+    await pool.query(
+      `UPDATE transactions
+       SET payment_key = $1,
+           wave_transaction_id = $2,
+           status = 'payment_processing'
+       WHERE reference = $3`,
+      [
+        payment.paymentKey,
+        payment.waveTransactionId,
+        reference
+      ]
+    );
+
+    return res.status(201).json({
+      success: true,
+      reference,
+      paymentStatus: payment.status,
+      transaction: {
+        reference,
+        type,
+        phone,
+        agentNumber: agent,
+        storeNumber: store,
+        amount,
+        status: "payment_processing"
+      },
+      message: "M-Pesa prompt sent. Check your phone and enter your PIN to authorize payment."
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+
+    console.error("Transaction error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      error: "Transaction could not be processed"
+    });
+
+  } finally {
+    client.release();
+  }
+});
+
+// ZETUPAY PAYMENT CALLBACK
 
 app.post("/api/zetupay/webhook", async (req, res) => {
-  if (!verifyZetuPaySignature(req)) {
+  const secret = process.env.ZETUPAY_SECRET_KEY;
+  const suppliedSecret = req.get("x-zetupay-secret");
+
+  if (!secret || !secureCompare(suppliedSecret, secret)) {
     return res.status(401).json({
       success: false,
-      error: "Invalid ZetuPay webhook signature"
+      error: "Unauthorized webhook"
     });
   }
 
-  const payment = req.body;
+  const { event, data } = req.body || {};
 
-  if (payment.status !== "success") {
+  if (event !== "payment.success") {
     return res.status(200).json({
       success: true,
-      message: "No successful payment to process"
+      message: "Event received"
     });
   }
 
-  const reference = clean(payment.reference);
-  const waveTransactionId = clean(payment.waveTransactionId);
-  const amount = Number(payment.amount);
+  if (!data || data.status !== "success") {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid payment event"
+    });
+  }
+
+  const reference = clean(data.reference);
+  const transactionId = clean(data.waveTransactionId);
+  const amount = Number(data.amount);
+  const receipt = clean(data.receiptNumber);
 
   if (
     !reference ||
-    !waveTransactionId ||
+    !transactionId ||
     !Number.isFinite(amount) ||
     amount <= 0
   ) {
     return res.status(400).json({
       success: false,
-      error: "Invalid payment information"
+      error: "Incomplete payment information"
     });
   }
 
@@ -148,96 +322,92 @@ app.post("/api/zetupay/webhook", async (req, res) => {
   try {
     await client.query("BEGIN");
 
-    // Store unique ZetuPay transaction IDs to prevent duplicate processing.
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS zetupay_webhook_events (
-        wave_transaction_id TEXT PRIMARY KEY,
-        reference TEXT NOT NULL,
-        amount NUMERIC NOT NULL,
-        received_at TIMESTAMPTZ DEFAULT NOW()
-      )
-    `);
-
-    const event = await client.query(
-      `INSERT INTO zetupay_webhook_events
-       (wave_transaction_id, reference, amount)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (wave_transaction_id) DO NOTHING
-       RETURNING wave_transaction_id`,
-      [waveTransactionId, reference, amount]
+    const transaction = await client.query(
+      `SELECT * FROM transactions
+       WHERE reference = $1
+       AND type = 'deposit'
+       FOR UPDATE`,
+      [reference]
     );
 
-    // ZetuPay may retry the same callback.
-    if (event.rowCount === 0) {
+    if (!transaction.rowCount) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        success: false,
+        error: "Deposit reference not found"
+      });
+    }
+
+    const current = transaction.rows[0];
+
+    if (Number(current.amount) !== amount) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        success: false,
+        error: "Payment amount does not match deposit"
+      });
+    }
+
+    if (current.status === "completed") {
       await client.query("COMMIT");
 
       return res.status(200).json({
         success: true,
-        message: "Duplicate callback already processed"
+        message: "Deposit already completed"
       });
     }
 
-    // Only complete a matching, unpaid deposit.
-    const updated = await client.query(
-      `UPDATE transactions
-       SET status = 'completed'
-       WHERE reference = $1
-         AND type = 'deposit'
-         AND amount = $2
-         AND status = 'awaiting_payment'
-       RETURNING reference, amount, status`,
-      [reference, amount]
+    const inserted = await client.query(
+      `INSERT INTO zetupay_webhook_events
+       (wave_transaction_id, reference, amount)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (wave_transaction_id) DO NOTHING
+       RETURNING wave_transaction_id`,
+      [transactionId, reference, amount]
     );
 
-    if (updated.rowCount === 0) {
-      // Check whether this reference was already completed.
-      const existing = await client.query(
-        `SELECT reference, amount, status
-         FROM transactions
-         WHERE reference = $1
-           AND type = 'deposit'`,
-        [reference]
-      );
+    if (!inserted.rowCount) {
+      await client.query("COMMIT");
 
-      if (
-        existing.rowCount &&
-        existing.rows[0].status === "completed" &&
-        Number(existing.rows[0].amount) === amount
-      ) {
-        await client.query("COMMIT");
-
-        return res.status(200).json({
-          success: true,
-          message: "Deposit was already completed"
-        });
-      }
-
-      throw new Error(
-        "No matching awaiting deposit found for this payment"
-      );
+      return res.status(200).json({
+        success: true,
+        message: "Duplicate callback received"
+      });
     }
+
+    await client.query(
+      `UPDATE transactions
+       SET status = 'completed',
+           wave_transaction_id = $1,
+           receipt_number = $2
+       WHERE reference = $3`,
+      [transactionId, receipt, reference]
+    );
 
     await client.query("COMMIT");
 
-    console.log("ZetuPay deposit confirmed:", {
+    console.log("DEPOSIT CONFIRMED", {
       reference,
-      waveTransactionId,
       amount,
-      receiptNumber: payment.receiptNumber
+      receipt,
+      transactionId
     });
 
     return res.status(200).json({
       success: true,
-      message: "Deposit successfully confirmed",
+      message: "Deposit confirmed",
       reference,
       amount,
+      receiptNumber: receipt,
       status: "completed"
     });
 
   } catch (error) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
 
-    console.error("ZetuPay webhook error:", error.message);
+    console.error("Webhook error:", error.message);
 
     return res.status(500).json({
       success: false,
@@ -249,87 +419,14 @@ app.post("/api/zetupay/webhook", async (req, res) => {
   }
 });
 
-// CREATE DEPOSIT OR WITHDRAWAL REQUEST
-
-app.post("/api/transactions", async (req, res) => {
-  try {
-    const type = clean(req.body.type);
-    const phone = clean(req.body.phone).replace(/[+\s-]/g, "");
-    const agent = clean(req.body.agentNumber);
-    const store = clean(req.body.storeNumber);
-    const amount = Number(req.body.amount);
-
-    if (!["deposit", "cash_withdrawal_request"].includes(type)) {
-      return res.status(400).json({
-        error: "Invalid transaction type"
-      });
-    }
-
-    if (!validPhone(phone)) {
-      return res.status(400).json({
-        error: "Invalid Kenyan phone number"
-      });
-    }
-
-    if (!agent || !store) {
-      return res.status(400).json({
-        error: "Agent and store numbers are required"
-      });
-    }
-
-    if (!Number.isFinite(amount) || amount < 10 || amount > 150000) {
-      return res.status(400).json({
-        error: "Invalid transaction amount"
-      });
-    }
-
-    const reference = generateReference();
-
-    const status = type === "deposit"
-      ? "awaiting_payment"
-      : "awaiting_agent";
-
-    const result = await pool.query(
-      `INSERT INTO transactions
-       (reference, type, customer_phone, agent_number,
-        store_number, amount, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
-       RETURNING *`,
-      [
-        reference,
-        type,
-        phone,
-        agent,
-        store,
-        amount,
-        status
-      ]
-    );
-
-    res.status(201).json({
-      success: true,
-      transaction: result.rows[0],
-      message: type === "deposit"
-        ? "Deposit request recorded. ZetuPay payment initiation must be configured."
-        : "Withdrawal request recorded. Agent authorization is required."
-    });
-
-  } catch (error) {
-    console.error(error.message);
-
-    res.status(500).json({
-      error: "Transaction could not be created"
-    });
-  }
-});
-
 // CHECK TRANSACTION
 
 app.get("/api/transactions/:reference", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT reference, type, customer_phone,
-       agent_number, store_number, amount, status, created_at
+       agent_number, store_number, amount, status,
+       receipt_number, created_at
        FROM transactions
        WHERE reference = $1`,
       [clean(req.params.reference)]
@@ -354,8 +451,19 @@ app.get("/api/transactions/:reference", async (req, res) => {
   }
 });
 
+// START SERVER AFTER DATABASE INITIALIZATION
+
 const port = process.env.PORT || 3000;
 
-app.listen(port, () => {
-  console.log(`M-Pesa Portal running on port ${port}`);
-});
+initializeDatabase()
+  .then(() => {
+    app.listen(port, () => {
+      console.log(
+        `M-Pesa Agent Portal running on port ${port}`
+      );
+    });
+  })
+  .catch(error => {
+    console.error("Database initialization failed:", error);
+    process.exit(1);
+  });
