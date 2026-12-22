@@ -1,0 +1,178 @@
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #f4f7f5;
+    color: #14221e;
+}
+
+header {
+    background: white;
+    padding: 18px 5%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid #ddd;
+}
+
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.logo {
+    background: #087a50;
+    color: white;
+    padding: 12px;
+    border-radius: 10px;
+    font-weight: bold;
+}
+
+.brand small {
+    display: block;
+    color: gray;
+    margin-top: 4px;
+}
+
+.online {
+    color: #087a50;
+    font-size: 12px;
+}
+
+main {
+    max-width: 950px;
+    margin: 35px auto;
+    padding: 15px;
+}
+
+.hero {
+    padding: 20px 0;
+}
+
+.hero h1 {
+    font-size: 42px;
+    line-height: 1.2;
+}
+
+.hero em {
+    color: #087a50;
+    font-style: normal;
+}
+
+.eyebrow {
+    color: #087a50;
+    font-weight: bold;
+}
+
+.panel {
+    background: white;
+    padding: 25px;
+    border-radius: 18px;
+    border: 1px solid #e5ece8;
+    max-width: 650px;
+}
+
+.tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 20px;
+}
+
+.tab {
+    flex: 1;
+    padding: 13px;
+    border: none;
+    border-radius: 9px;
+    cursor: pointer;
+    background: #eef3ef;
+    font-weight: bold;
+}
+
+.tab.active {
+    background: #087a50;
+    color: white;
+}
+
+label {
+    display: block;
+    margin: 16px 0;
+    font-weight: bold;
+    font-size: 14px;
+}
+
+input {
+    display: block;
+    width: 100%;
+    padding: 14px;
+    margin-top: 8px;
+    border: 1px solid #dce6df;
+    border-radius: 9px;
+    font-size: 15px;
+}
+
+input:focus {
+    outline: 2px solid #087a50;
+}
+
+.notice {
+    padding: 13px;
+    background: #eef7f1;
+    border-left: 3px solid #087a50;
+    margin: 20px 0;
+    font-size: 13px;
+}
+
+.submit {
+    width: 100%;
+    background: #087a50;
+    color: white;
+    border: none;
+    padding: 15px;
+    border-radius: 10px;
+    font-weight: bold;
+    cursor: pointer;
+}
+
+.info-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 15px;
+    margin-top: 25px;
+}
+
+.info-grid article {
+    background: white;
+    padding: 18px;
+    border-radius: 12px;
+}
+
+.info-grid p {
+    color: #68766f;
+    font-size: 13px;
+}
+
+footer {
+    text-align: center;
+    color: gray;
+    padding: 30px 0;
+    font-size: 12px;
+}
+
+@media(max-width: 600px) {
+    .hero h1 {
+        font-size: 32px;
+    }
+
+    .info-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .panel {
+        padding: 16px;
+    }
+}
